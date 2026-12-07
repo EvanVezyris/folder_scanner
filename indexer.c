@@ -190,15 +190,15 @@ int main(int argc, char **argv)
             failed = 1;
     }
 
-    fprintf(stderr, "\n========== INDEXER SUMMARY ==========\n");
+    fprintf(stderr, "\n INDEXER SUMMARY\n");
     fprintf(stderr, "Files received:         %zu\n", files);
-    fprintf(stderr, "Word occurrences:       %zu\n", idx.count);
+    fprintf(stderr, "Word occurrences:       %zu\n", count);
     fprintf(stderr, "Unique words:           %zu\n", words);
     fprintf(stderr, "Unique word/file pairs: %zu\n", pairs);
-    fprintf(stderr, "Output:                  %s\n", output);
-    fprintf(stderr, "Status:                  %s\n",
-            failed ? "FAILED" : "SUCCESS");
-    fprintf(stderr, "=====================================\n");
+    fprintf(stderr, "Output:                 %s\n", output);
+    fprintf(stderr, "Status:                 %s\n",
+        failed ? "FAILED" : "SUCCESS");
+    fprintf(stderr, "---------\n");
 
     free(path);
     free(line);
