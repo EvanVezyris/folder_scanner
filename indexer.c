@@ -192,7 +192,7 @@ int main(int argc, char **argv)
 
     fprintf(stderr, "\n INDEXER SUMMARY\n");
     fprintf(stderr, "Files received:         %zu\n", files);
-    fprintf(stderr, "Word occurrences:       %zu\n", count);
+    fprintf(stderr, "Word occurrences:       %zu\n", idx.count);
     fprintf(stderr, "Unique words:           %zu\n", words);
     fprintf(stderr, "Unique word/file pairs: %zu\n", pairs);
     fprintf(stderr, "Output:                 %s\n", output);

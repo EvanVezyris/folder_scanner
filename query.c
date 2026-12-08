@@ -1,4 +1,4 @@
-/*
+
 
 #define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
@@ -9,7 +9,7 @@
 
 #define DEFAULT_INDEX "index.txt"
 #define MAX_QUERY_WORDS 64
-*/
+
 
 typedef struct {
     char  *line;    /* owns the memory; word and paths point inside it */
