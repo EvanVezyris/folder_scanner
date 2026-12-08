@@ -1,5 +1,22 @@
-// Exposes POSIX functions like strdup(), lstat(), and clock_gettime() on Linux.
-// Without this, compiling with strict C flags throws implicit declaration errors.
+/* ============================================================================
+ * ORAL EXAM QUICK CHEAT SHEET — HOW THIS PROGRAM FITS THE PIPELINE
+ * ============================================================================
+ * 1. PIPELINE: ./scanner <dir> -t 4 | ./indexer index.txt   --->   ./query -i index.txt <words>
+ *    - scanner.c: Crawls folders with pthreads, hashes files/folders for duplicates,
+ *                 streams raw file text to stdout (pipe) and summaries to stderr (screen).
+ *    - indexer.c: Reads scanner's stdout via Linux pipe while scanner runs, lowercases
+ *                 words, sorts (word, path) pairs, deduplicates, writes tab-separated index.txt.
+ *    - query.c:   Loads index.txt, splits on tabs ('\t') so paths with spaces don't break,
+ *                 uses binary search (bsearch) to run an AND intersection search.
+ *
+ * 2. WHY 8 THREADS IS NOT 8x FASTER (Sub-linear Speedup):
+ *    - Mutex contention: threads still take turns waiting on shared locks
+ *      (queue, visited, file_table, stats, stdout).
+ *    - OS kernel serialization on filesystem calls + thread create/join overhead on small files.
+ * ============================================================================ */
+
+// Exposes POSIX functions (strdup, lstat, clock_gettime) on Linux.
+// WHAT IF REMOVED: Compiling with strict C flags throws implicit declaration errors.
 #define _POSIX_C_SOURCE 200809L
 
 #include <dirent.h>
@@ -14,15 +31,15 @@
 #include <time.h>
 
 #define MAX_PATH_LEN 4096
-// Cap file reads at 10MB so a huge binary/log file doesn't eat all RAM.
+// WHY 10MB CAP: Prevents a single huge binary/log file from blowing up RAM via malloc().
 #define MAX_FILE_SIZE (10 * 1024 * 1024) // Skip files > 10MB
 
 /* ---------------- 64-bit FNV-1a Hashing ---------------- */
-// Standard 64-bit FNV-1a offset basis. Used to fingerprint file contents and folders.
+// Standard 64-bit FNV-1a starting seed. Used to fingerprint file contents and folders.
 static uint64_t fnv1a_init(void) { return 14695981039346656037ULL; }
 
-// Hashes a block of bytes into a 64-bit value (fast, deterministic, non-cryptographic).
-// Identical bytes always produce the same hash across runs and across threads.
+// Fast, deterministic, non-cryptographic byte hash: identical bytes ALWAYS give the same hash.
+// IMPORTANT: Input order matters — hashing (A then B) != hashing (B then A).
 static uint64_t fnv1a_update(uint64_t hash, const void *data, size_t len) {
     const unsigned char *bytes = (const unsigned char *)data;
     for (size_t i = 0; i < len; i++) {
@@ -38,16 +55,18 @@ typedef struct QueueNode {
     struct QueueNode *next;
 } QueueNode;
 
-// Shared FIFO work queue holding directory paths waiting to be scanned.
-// 'active_workers' tracks how many threads are currently scanning a directory.
-// We need both an empty queue AND active_workers == 0 to know no new subdirs can appear.
+// Shared FIFO linked-list work queue holding directory paths waiting to be scanned.
+// WHY BOTH 'head == NULL' AND 'active_workers == 0' ARE NEEDED TO SHUT DOWN:
+//   - At startup, main() pushes ONLY root_dir. Thread 1 pops it -> queue is now empty,
+//     but active_workers == 1 because Thread 1 is still scanning and may discover subfolders.
+//   - Work is ONLY truly finished when queue is empty AND active_workers == 0.
 typedef struct {
     QueueNode *head;
     QueueNode *tail;
     int active_workers;
     bool shutdown;
-    pthread_mutex_t lock;
-    pthread_cond_t cond;
+    pthread_mutex_t lock; // Padlock: only 1 thread modifies head/tail/active_workers/shutdown at a time.
+    pthread_cond_t cond;  // Wake-up bell: lets idle threads sleep with 0% CPU (no busy-waiting).
 } DirQueue;
 
 static void queue_init(DirQueue *q) {
@@ -58,8 +77,8 @@ static void queue_init(DirQueue *q) {
     pthread_cond_init(&q->cond, NULL);
 }
 
-// Adds a directory path to the back of the queue and wakes one sleeping worker.
-// Without the mutex, concurrent pushes/pops would corrupt head/tail pointers.
+// Adds a newly discovered folder to the back of the queue and wakes 1 sleeping worker.
+// WHAT IF NO MUTEX: Two threads pushing/popping simultaneously corrupt head/tail pointers -> crash.
 static void queue_push(DirQueue *q, const char *path) {
     QueueNode *node = malloc(sizeof(QueueNode));
     if (!node) return;
@@ -73,30 +92,36 @@ static void queue_push(DirQueue *q, const char *path) {
     } else {
         q->head = q->tail = node;
     }
-    // Wake one waiting worker since at least one new directory is now ready.
+    // Signal wakes ONE sleeping thread because we just added ONE folder for it to grab.
     pthread_cond_signal(&q->cond);
     pthread_mutex_unlock(&q->lock);
 }
 
-// Pops the next directory for a worker to scan. Returns NULL when all work is done.
+// Pops the next folder path for a worker. Returns NULL when all work in the program is done.
 static char *queue_pop(DirQueue *q) {
     pthread_mutex_lock(&q->lock);
 
-    // Must be a while-loop (not an if) because of spurious wakeups and because another
-    // thread could grab the only item before this thread reacquires the lock.
+    // WHY 'while' INSTEAD OF 'if' AROUND pthread_cond_wait():
+    //   1. Spurious wakeups: Linux/POSIX can wake a thread even when nobody signaled.
+    //   2. Stolen work: Another thread can sneak in, grab the lock, and pop the only item
+    //      before this thread reacquires the lock.
+    //   WHAT IF CHANGED TO 'if': Thread skips re-checking q->head == NULL, reads NULL -> SEGFAULT.
     while (q->head == NULL) {
-        // If queue is empty AND nobody is busy scanning, no more subdirs can be added.
-        // Without checking active_workers, waiting threads would exit early while
-        // another thread is still scanning root_dir and hasn't pushed subdirs yet.
+        // WHY CHECK active_workers == 0:
+        //   If active_workers > 0, another thread is still scanning a folder and might push
+        //   more subfolders. Without this check, Threads 2-4 would see an empty queue right
+        //   after Thread 1 pops root_dir and exit early before subdirectories are discovered.
         if (q->active_workers == 0) {
             q->shutdown = true;
-            // Must broadcast (not signal) so ALL waiting threads wake up and exit.
-            // Using signal() here would leave other threads stuck asleep (deadlock).
+            // WHY broadcast() INSTEAD OF signal() ON SHUTDOWN:
+            //   signal() only wakes ONE sleeping thread. If 3 threads are asleep, 1 wakes up
+            //   and exits while the other 2 sleep forever -> DEADLOCK (program hangs at pthread_join).
+            //   broadcast() wakes ALL sleeping threads so every thread sees shutdown == true and exits.
             pthread_cond_broadcast(&q->cond);
             pthread_mutex_unlock(&q->lock);
             return NULL;
         }
-        // Releases lock while sleeping and automatically reacquires it on wakeup.
+        // Automatically unlocks q->lock, puts thread to sleep (0% CPU), and re-locks on wakeup.
         pthread_cond_wait(&q->cond, &q->lock);
         if (q->shutdown && q->head == NULL) {
             pthread_mutex_unlock(&q->lock);
@@ -107,7 +132,7 @@ static char *queue_pop(DirQueue *q) {
     QueueNode *node = q->head;
     q->head = node->next;
     if (!q->head) q->tail = NULL;
-    // Mark this worker active before unlocking so no other thread triggers early shutdown.
+    // Increment active_workers BEFORE unlocking so no other thread thinks work is done.
     q->active_workers++;
     pthread_mutex_unlock(&q->lock);
 
@@ -116,13 +141,14 @@ static char *queue_pop(DirQueue *q) {
     return path;
 }
 
-// Called after a worker finishes scanning a directory (and pushing any subdirs it found).
-// If this wasn't called, active_workers would never hit 0 and threads would hang forever.
+// Called AFTER a worker finishes scanning a folder and pushing all its subdirectories.
+// WHAT IF FORGOTTEN: active_workers never hits 0, so waiting threads hang forever (deadlock).
 static void queue_task_done(DirQueue *q) {
     pthread_mutex_lock(&q->lock);
     q->active_workers--;
     if (q->head == NULL && q->active_workers == 0) {
         q->shutdown = true;
+        // Wake ALL sleeping threads so none stay stuck in pthread_cond_wait (deadlock).
         pthread_cond_broadcast(&q->cond);
     }
     pthread_mutex_unlock(&q->lock);
@@ -134,9 +160,10 @@ static void queue_destroy(DirQueue *q) {
 }
 
 /* ---------------- Visited Directory Set (dev + ino) ---------------- */
-// Uniquely identifies a directory by filesystem device ID + inode number.
-// Safer than comparing path strings because different paths (or mounts/links) can point
-// to the exact same underlying directory.
+// Unique physical fingerprint of a directory: (device/drive ID, inode number).
+// WHY NOT JUST STORE PATH STRINGS:
+//   Two different path strings (e.g., bind mounts or alternate paths) can point to the exact
+//   same physical directory on disk. String comparison would miss that; (dev, ino) catches it.
 typedef struct {
     dev_t dev;
     ino_t ino;
@@ -155,9 +182,11 @@ static void visited_init(VisitedSet *v) {
     pthread_mutex_init(&v->lock, NULL);
 }
 
-// Checks if (dev, ino) was already seen; if not, records it and returns true.
-// Lookup and insert happen under the same lock so two threads can't both see "not visited"
-// and push the same directory twice (classic check-then-act race condition).
+// Atomically checks if (dev, ino) was already seen; if not, records it and returns true.
+// WHAT IF SPLIT INTO SEPARATE is_visited() AND mark_visited() LOCKS:
+//   Classic CHECK-THEN-ACT RACE CONDITION: Thread 1 checks ("not visited") and unlocks;
+//   Thread 2 sneaks in, checks ("not visited"), and unlocks. BOTH threads push the same
+//   folder onto the queue -> entire subtree gets scanned twice and duplicated in indexer.
 static bool visited_add(VisitedSet *v, dev_t dev, ino_t ino) {
     pthread_mutex_lock(&v->lock);
     for (size_t i = 0; i < v->count; i++) {
@@ -181,7 +210,6 @@ static void visited_destroy(VisitedSet *v) {
 }
 
 /* ---------------- File & Folder Records (for Duplicates) ---------------- */
-// Stores metadata and content hash for one processed file.
 typedef struct {
     char *path;
     char *dir_path;
@@ -190,14 +218,13 @@ typedef struct {
     size_t size;
 } FileRecord;
 
-// Stores the combined fingerprint for one directory (built from its direct files).
 typedef struct {
     char *dir_path;
     uint64_t folder_hash;
     size_t file_count;
 } FolderRecord;
 
-// Mutex-protected dynamic array collecting every file record across all worker threads.
+// Mutex-protected dynamic array storing every processed file's hash/path for duplicate reports.
 typedef struct {
     FileRecord *files;
     size_t count;
@@ -211,8 +238,9 @@ static void filetable_init(FileTable *ft) {
     pthread_mutex_init(&ft->lock, NULL);
 }
 
-// Appends a file's hash and paths to the shared table.
-// Strings are strdup()'d because scan_directory()'s buffers get reused on the next entry.
+// Appends one file record to the shared FileTable.
+// WHY strdup(): scan_directory() reuses its local full_path buffer on every readdir() loop;
+// without strdup(), all stored paths would point to overwritten/freed memory.
 static void filetable_add(FileTable *ft, const char *path, const char *dir_path,
                           const char *filename, uint64_t hash, size_t size) {
     pthread_mutex_lock(&ft->lock);
@@ -241,9 +269,10 @@ static void filetable_destroy(FileTable *ft) {
 }
 
 /* ---------------- Shared Global State ---------------- */
-// Bundled into one struct and passed to worker_thread() instead of using global variables.
-// Separate locks (queue, visited, file_table, stdout, stats) reduce lock contention
-// compared to putting one big lock around everything.
+// Passed by pointer to every worker_thread() instead of using messy global variables.
+// WHY FINE-GRAINED LOCKING (5 separate mutexes instead of 1 giant mutex):
+//   Reduces lock contention. Example: while Thread 1 holds stdout_lock to write to the pipe,
+//   Thread 2 can still pop a folder from DirQueue or update FileTable without waiting.
 typedef struct {
     DirQueue queue;
     VisitedSet visited;
@@ -258,13 +287,18 @@ typedef struct {
 } ScannerState;
 
 /* ---------------- Core Processing Logic ---------------- */
-// Reads a regular file, computes its content hash, saves it for duplicate detection,
-// and streams its contents to stdout for indexer.c.
+// Reads one regular file, computes its FNV-1a hash, records it in FileTable, and emits it to stdout.
+// WHY NOT LOCK THE ENTIRE FUNCTION WITH ONE MUTEX:
+//   Disk I/O (fread) and hashing (fnv1a_update) are the heavy work and run on each thread's
+//   own private buffer (buf). Locking all of process_file() would serialize execution back
+//   down to 1 thread at a time and defeat the entire point of multithreading.
 static void process_file(ScannerState *st, const char *dir_path,
                          const char *filename, const char *full_path,
                          const struct stat *sb) {
-    // Counter increments aren't atomic in C; without stats_lock, threads could overwrite
-    // each other's updates and report the wrong file counts.
+    // WHY LOCK A 1-LINE INCREMENT (files_examined++):
+    //   '++' is NOT atomic in C; CPU executes 3 steps: (1) Read, (2) Add 1, (3) Write back.
+    //   WHAT IF UNLOCKED: Race condition (lost update) — two threads both read 10, both add 1,
+    //   and both write 11 instead of 12, causing inaccurate stats.
     pthread_mutex_lock(&st->stats_lock);
     st->files_examined++;
     pthread_mutex_unlock(&st->stats_lock);
@@ -294,23 +328,24 @@ static void process_file(ScannerState *st, const char *dir_path,
         return;
     }
 
+    // UNLOCKED PARALLEL WORK: Each thread reads & hashes into its own private 'buf'.
     size_t nread = fread(buf, 1, size, fp);
     fclose(fp);
     buf[nread] = '\0';
 
-    // Hash and record the file (hashing happens outside any lock so threads work in parallel).
     uint64_t hash = fnv1a_update(fnv1a_init(), buf, nread);
     filetable_add(&st->file_table, full_path, dir_path, filename, hash, nread);
 
-    // Emit the FILE:/END_FILE block to stdout for the indexer pipe.
-    // stdout_lock keeps the entire block atomic; without it, two threads would mix
-    // their file contents together and corrupt the indexer's input stream.
+    // Emit FILE:<path> -> raw bytes -> END_FILE to stdout (connected to indexer via Linux pipe).
+    // WHAT IF stdout_lock IS REMOVED:
+    //   Threads INTERLEAVE their writes (e.g., Thread 1 prints half of fileA, Thread 2 cuts
+    //   in and prints fileB), scrambling the FILE:/END_FILE framing and corrupting indexer.
     if (st->emit_to_stdout) {
         pthread_mutex_lock(&st->stdout_lock);
         printf("FILE:%s\n", full_path);
         fwrite(buf, 1, nread, stdout);
-        // Make sure END_FILE starts on its own line even if the file has no trailing '\n'
-        // (otherwise END_FILE gets stuck to the last word and indexer misses it).
+        // NEWLINE GUARD: Guarantees END_FILE starts on its own line even if the file didn't end
+        // with '\n' (otherwise "helloEND_FILE" gets glued together and indexer misses END_FILE).
         if (nread == 0 || buf[nread - 1] != '\n') putchar('\n');
         printf("END_FILE\n");
         pthread_mutex_unlock(&st->stdout_lock);
@@ -323,10 +358,11 @@ static void process_file(ScannerState *st, const char *dir_path,
     pthread_mutex_unlock(&st->stats_lock);
 }
 
-// Opens one directory, pushes unseen subdirectories onto the queue, and processes files.
+// Opens one folder, enqueues unseen subdirectories, and processes regular files.
 static void scan_directory(ScannerState *st, const char *dir_path) {
     DIR *dir = opendir(dir_path);
     if (!dir) {
+        // Permission denied or vanished folder: record failure and keep going (don't crash).
         pthread_mutex_lock(&st->stats_lock);
         st->files_failed++;
         pthread_mutex_unlock(&st->stats_lock);
@@ -337,8 +373,7 @@ static void scan_directory(ScannerState *st, const char *dir_path) {
     char full_path[MAX_PATH_LEN];
 
     while ((entry = readdir(dir)) != NULL) {
-        // Skip "." and ".." so we don't waste time re-statting current/parent dirs
-        // (and without VisitedSet, not skipping these would cause infinite recursion).
+        // Skip "." (current dir) and ".." (parent dir) to avoid bouncing in place or walking upward.
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
             continue;
 
@@ -350,8 +385,10 @@ static void scan_directory(ScannerState *st, const char *dir_path) {
             continue;
         }
 
-        // Use lstat() instead of stat() so we inspect symlinks themselves instead of
-        // following them (which prevents symlink cycles from looping forever).
+        // WHY lstat() INSTEAD OF stat():
+        //   stat() follows symbolic links (shortcuts) and treats a link to a parent folder as
+        //   a real directory -> infinite loop. lstat() inspects the symlink itself so S_ISDIR
+        //   is false and the link safely falls into the 'else' branch (skipped).
         struct stat sb;
         if (lstat(full_path, &sb) != 0) {
             pthread_mutex_lock(&st->stats_lock);
@@ -361,43 +398,46 @@ static void scan_directory(ScannerState *st, const char *dir_path) {
         }
 
         if (S_ISDIR(sb.st_mode)) {
-            // Only enqueue subdirectories we haven't visited yet.
+            // Only push subdirectories whose (dev, ino) hasn't been visited yet.
             if (visited_add(&st->visited, sb.st_dev, sb.st_ino)) {
                 queue_push(&st->queue, full_path);
             }
         } else if (S_ISREG(sb.st_mode)) {
             process_file(st, dir_path, entry->d_name, full_path, &sb);
         } else {
-            // Skip symlinks, FIFOs, sockets, device files, etc.
+            // Symlinks, FIFOs (named pipes), sockets, device files -> skip safely.
             pthread_mutex_lock(&st->stats_lock);
             st->files_skipped++;
             pthread_mutex_unlock(&st->stats_lock);
         }
     }
 
+    // Releases the OS file descriptor. WHAT IF FORGOTTEN: FD leak -> hits Linux open-file limit.
     closedir(dir);
 }
 
-// Entry point for each worker thread (also called directly by main when -t 1).
+// Worker loop run by every pthread (and called directly by main when -t 1).
 static void *worker_thread(void *arg) {
     ScannerState *st = (ScannerState *)arg;
     while (true) {
         char *dir_path = queue_pop(&st->queue);
-        if (!dir_path) break; // NULL signals all work is finished.
+        if (!dir_path) break; // NULL = queue empty AND active_workers == 0 -> all done.
         scan_directory(st, dir_path);
         free(dir_path);
-        // Must call queue_task_done AFTER scan_directory() finishes pushing subdirs;
-        // calling it before could let active_workers hit 0 too early and cut off the scan.
+        // MUST BE CALLED *AFTER* scan_directory() FINISHES PUSHING SUBDIRECTORIES!
+        // WHAT IF MOVED BEFORE scan_directory(): active_workers drops to 0 while queue is empty,
+        // tricking waiting threads into shutting down before root_dir's subfolders are pushed.
         queue_task_done(&st->queue);
     }
     return NULL;
 }
 
 /* ---------------- Duplicate Reporting ---------------- */
-// Note: All reporting functions run AFTER pthread_join(), when only main() is running,
-// so no mutex locks are needed to sort or read FileTable here.
+// WHY NO MUTEX LOCKS ARE NEEDED IN ANY REPORTING FUNCTION BELOW:
+//   These run AFTER pthread_join() finishes. All worker threads are already terminated, so
+//   main() is the ONLY thread running -> zero possibility of race conditions.
 
-// Sort files by hash (then path for clean, consistent output order).
+// Sort files by content hash (path is tie-breaker for clean output).
 static int cmp_file_by_hash(const void *a, const void *b) {
     const FileRecord *fa = (const FileRecord *)a;
     const FileRecord *fb = (const FileRecord *)b;
@@ -406,9 +446,11 @@ static int cmp_file_by_hash(const void *a, const void *b) {
     return strcmp(fa->path, fb->path);
 }
 
-// Sort files by directory first, then by filename inside each directory.
-// Sorting by filename is essential so two identical folders always hash their files
-// in the exact same order regardless of thread scheduling or readdir() order.
+// Sort files by directory first, then ALPHABETICALLY by filename inside each directory.
+// WHY ALPHABETICAL FILENAME SORTING IS MANDATORY:
+//   readdir() and multiple threads visit files in unpredictable orders. Because hashing is
+//   order-sensitive (hash(a, b) != hash(b, a)), sorting filenames guarantees two identical
+//   folders always hash their files in the exact same order and produce matching folder hashes.
 static int cmp_file_by_dir(const void *a, const void *b) {
     const FileRecord *fa = (const FileRecord *)a;
     const FileRecord *fb = (const FileRecord *)b;
@@ -425,7 +467,7 @@ static int cmp_folder_by_hash(const void *a, const void *b) {
     return strcmp(fa->dir_path, fb->dir_path);
 }
 
-// Groups files with matching content hash AND byte size and prints them to stderr.
+// Finds duplicate files by content (ignores filenames). Prints to stderr so pipe stays clean.
 static size_t report_duplicate_files(FileTable *ft) {
     if (ft->count < 2) return 0;
     qsort(ft->files, ft->count, sizeof(FileRecord), cmp_file_by_hash);
@@ -434,7 +476,7 @@ static size_t report_duplicate_files(FileTable *ft) {
     size_t i = 0;
     while (i < ft->count) {
         size_t j = i + 1;
-        // Checking both hash and size reduces the already-tiny chance of a hash collision.
+        // Require BOTH matching 64-bit hash AND matching byte size (guards against rare collisions).
         while (j < ft->count && ft->files[j].hash == ft->files[i].hash &&
                ft->files[j].size == ft->files[i].size) {
             j++;
@@ -452,13 +494,13 @@ static size_t report_duplicate_files(FileTable *ft) {
     return dup_groups;
 }
 
-// Detects duplicate folders by hashing each folder's sorted (filename, file_hash) pairs.
-// Never uses the folder's own name—only its actual file names and file contents.
+// Finds duplicate folders by hashing each folder's sorted (filename, file_hash) contents.
+// WHY folderA AND folderB STILL MATCH: The folder's own name is NEVER included in the hash —
+// only the sorted filenames and content hashes of the files inside it.
 static size_t report_duplicate_folders(FileTable *ft) {
     if (ft->count == 0) return 0;
 
     // Group files by directory and sort filenames alphabetically for a deterministic hash.
-    // Without sorting by filename, identical folders scanned in different orders would not match.
     qsort(ft->files, ft->count, sizeof(FileRecord), cmp_file_by_dir);
 
     FolderRecord *folders = malloc(ft->count * sizeof(FolderRecord));
@@ -520,7 +562,7 @@ int main(int argc, char *argv[]) {
     int num_threads = 4;
     bool emit_to_stdout = true;
 
-    // Parse optional -t <threads> and --no-emit (used for clean timing benchmarks).
+    // Optional flags: -t <threads> for thread count, --no-emit for clean timing benchmarks.
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
             num_threads = atoi(argv[++i]);
@@ -530,7 +572,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Validate that the starting path actually exists and is a directory.
+    // Validate root_dir exists and is a directory before spawning any threads.
     struct stat root_sb;
     if (lstat(root_dir, &root_sb) != 0 || !S_ISDIR(root_sb.st_mode)) {
         fprintf(stderr, "Error: '%s' is not a valid directory.\n", root_dir);
@@ -545,25 +587,26 @@ int main(int argc, char *argv[]) {
     pthread_mutex_init(&st.stats_lock, NULL);
     st.emit_to_stdout = emit_to_stdout;
 
-    // Seed the visited set and queue with the starting folder before workers start.
+    // Seed VisitedSet and DirQueue with root_dir BEFORE workers start.
     visited_add(&st.visited, root_sb.st_dev, root_sb.st_ino);
     queue_push(&st.queue, root_dir);
 
-    // CLOCK_MONOTONIC measures true elapsed time and won't jump if the system clock changes.
+    // CLOCK_MONOTONIC measures true elapsed time (immune to system wall-clock jumps).
     struct timespec t_start, t_end;
     clock_gettime(CLOCK_MONOTONIC, &t_start);
 
     if (num_threads == 1) {
-        // True single-threaded sequential mode (avoids pthread creation overhead).
+        // True single-threaded sequential mode (zero pthread_create/join overhead).
         worker_thread(&st);
     } else {
-        // Multithreaded mode: spawn N worker threads and wait for all of them to finish.
+        // Multithreaded mode: spawn N workers and wait until EVERY worker exits.
         pthread_t *threads = malloc((size_t)num_threads * sizeof(pthread_t));
         for (int i = 0; i < num_threads; i++) {
             pthread_create(&threads[i], NULL, worker_thread, &st);
         }
-        // pthread_join() is mandatory: without it, main() would print partial stats
-        // and exit (killing the whole process) while workers are still scanning.
+        // WHAT IF pthread_join() IS REMOVED:
+        //   main() immediately prints empty/incomplete stats, frees FileTable/Queue out from
+        //   under still-running workers (crash), and returns — killing the entire process mid-scan.
         for (int i = 0; i < num_threads; i++) {
             pthread_join(threads[i], NULL);
         }
@@ -574,7 +617,9 @@ int main(int argc, char *argv[]) {
     double elapsed = (t_end.tv_sec - t_start.tv_sec) +
                      (t_end.tv_nsec - t_start.tv_nsec) / 1e9;
 
-    // All summary/duplicate output goes to stderr so stdout stays pure for the indexer pipe.
+    // WHY stderr INSTEAD OF stdout:
+    //   stdout is wired into the Linux pipe feeding indexer.c. Printing summaries to stderr
+    //   displays them on your terminal without leaking into the pipe and corrupting index.txt.
     fprintf(stderr, "\n================ SCAN SUMMARY ================\n");
     fprintf(stderr, "Mode:             %s\n", num_threads == 1 ? "Single-threaded" : "Multithreaded");
     fprintf(stderr, "Threads:          %d\n", num_threads);
